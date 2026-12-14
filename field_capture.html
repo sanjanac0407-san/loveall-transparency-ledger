@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Field Capture & Supervisor Approval</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; }
+    .banner { padding: 12px 16px; border-radius: 8px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem; font-weight: 600; }
+    .agent { background: #e0f2fe; color: #0369a1; }
+    .supervisor { background: #fef3c7; color: #92400e; }
+    .card { border: 1px solid #d1d5db; border-radius: 8px; padding: 1rem; margin-bottom: 1.5rem; }
+    label { display: block; margin-top: 0.75rem; font-size: 0.9rem; font-weight: 500; }
+    input { width: 100%; padding: 8px; margin-top: 4px; box-sizing: border-box; }
+    button { margin-top: 10px; padding: 8px 14px; cursor: pointer; }
+    .event-item { border-top: 1px solid #e5e7eb; padding: 10px 0; }
+  </style>
+</head>
+<body>
+  <div id="roleBanner" class="banner agent">
+    <span id="roleLabel">DEMO ROLE: FIELD AGENT</span>
+    <button type="button" onclick="toggleRole()">Switch Role</button>
+  </div>
+
+  <div class="card">
+    <h3>1. Field Meal Capture</h3>
+    <button type="button" onclick="simulateScan('QR:JOB-401')">Simulate QR Scan (QR:JOB-401)</button>
+    <form id="captureForm">
+      <label>QR Code or Job ID <input id="jobId" value="QR:JOB-401" required /></label>
+      <label>Event Time (UTC ISO-8601) <input id="eventTime" required /></label>
+      <label>Site Location <input id="location" value="North Zone Govt School" required /></label>
+      <label>Meal Count <input id="mealCount" type="number" min="1" value="250" required /></label>
+      <label>Photo Evidence Ref <input id="photoEvidence" value="photos/job401_batch1.jpg" required /></label>
+      <button type="submit">Submit Field Capture</button>
+    </form>
+    <p id="statusMsg"></p>
+  </div>
+
+  <div class="card">
+    <h3>2. Submitted Events (Supervisor Review Gate)</h3>
+    <div id="eventsList">No events logged in this session yet.</div>
+  </div>
+
+  <div class="card">
+    <h3>3. Public Verified Impact Totals</h3>
+    <p><strong>Verified Meals:</strong> <span id="verifiedMeals">0</span></p>
+    <pre id="verifiedEvents">[]</pre>
+  </div>
+
+  <script>
+    const API = "http://127.0.0.1:8000";
+    let currentRole = "FIELD_AGENT";
+    const sessionEvents = [];
+
+    document.getElementById("eventTime").value = new Date().toISOString();
+
+    function toggleRole() {
+      currentRole = currentRole === "FIELD_AGENT" ? "SUPERVISOR" : "FIELD_AGENT";
+      const banner = document.getElementById("roleBanner");
+      banner.className = currentRole === "SUPERVISOR" ? "banner supervisor" : "banner agent";
+      document.getElementById("roleLabel").textContent =
+        currentRole === "SUPERVISOR" ? "DEMO ROLE: SUPERVISOR [SIMULATED]" : "DEMO ROLE: FIELD AGENT";
+      renderEvents();
+    }
+
+    function simulateScan(qrValue) {
+      document.getElementById("jobId").value = qrValue;
+      document.getElementById("eventTime").value = new Date().toISOString();
+    }
+
+    document.getElementById("captureForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const payload = {
+        qr_or_job_id: document.getElementById("jobId").value,
+        event_time: document.getElementById("eventTime").value,
+        location: document.getElementById("location").value,
+        meal_count: Number(document.getElementById("mealCount").value),
+        photo_evidence: document.getElementById("photoEvidence").value,
+      };
+      const res = await fetch(API + "/api/field/events", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        sessionEvents.push(data);
+        document.getElementById("statusMsg").textContent = "Logged " + data.event_id + " as " + data.status;
+        renderEvents();
+        refreshVerifiedTotals();
+      } else {
+        document.getElementById("statusMsg").textContent = "Error: " + data.detail;
+      }
+    });
+
+    async function reviewEvent(eventId, decision) {
+      const res = await fetch(API + "/api/field/events/" + eventId + "/review", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-User-Role": currentRole,
+        },
+        body: JSON.stringify({ decision: decision }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        const idx = sessionEvents.findIndex((item) => item.event_id === eventId);
+        if (idx !== -1) sessionEvents[idx] = data;
+        renderEvents();
+        refreshVerifiedTotals();
+      } else {
+        alert("HTTP " + res.status + ": " + data.detail);
+      }
+    }
+
+    function renderEvents() {
+      const container = document.getElementById("eventsList");
+      if (!sessionEvents.length) return;
+      container.innerHTML = sessionEvents.map((ev) => {
+        const buttons = (currentRole === "SUPERVISOR" && ev.status === "PENDING")
+          ? '<div><button onclick="reviewEvent(\'' + ev.event_id + '\', \'APPROVED\')">Approve</button> ' +
+            '<button onclick="reviewEvent(\'' + ev.event_id + '\', \'REJECTED\')">Reject</button></div>'
+          : "";
+        return '<div class="event-item"><strong>' + ev.event_id + '</strong> (' + ev.job_id + ') - ' +
+          ev.meal_count + ' meals @ ' + ev.location + ' [<strong>' + ev.status + '</strong>]' + buttons + '</div>';
+      }).join("");
+    }
+
+    async function refreshVerifiedTotals() {
+      const res = await fetch(API + "/api/impact/verified");
+      const data = await res.json();
+      document.getElementById("verifiedMeals").textContent = data.verified_meals;
+      document.getElementById("verifiedEvents").textContent = JSON.stringify(data.verified_events, null, 2);
+    }
+
+    refreshVerifiedTotals();
+  </script>
+</body>
+</html>
