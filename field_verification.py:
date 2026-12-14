@@ -1,0 +1,101 @@
+from datetime import datetime, timezone
+from typing import Dict, Literal, Optional
+from fastapi import FastAPI, Header, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, Field
+
+app = FastAPI(title="Field Verification and Public Totals Service")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+VALID_JOBS = {
+    "JOB-401": "North Zone School Lunch Distribution",
+    "JOB-402": "Community Shelter Dinner Drive",
+    "JOB-403": "Mobile Kitchen Relief Route B",
+}
+
+FIELD_EVENTS_DB: Dict[str, dict] = {}
+
+
+class FieldCaptureRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    qr_or_job_id: str = Field(..., min_length=3)
+    event_time: str
+    location: str = Field(..., min_length=2)
+    meal_count: int = Field(..., gt=0)
+    photo_evidence: str = Field(..., min_length=3)
+
+
+class SupervisorReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["APPROVED", "REJECTED"]
+    reviewer_note: Optional[str] = None
+
+
+def normalize_job_id(raw_code: str) -> str:
+    cleaned = raw_code.strip().upper()
+    return cleaned.removeprefix("QR:")
+
+
+@app.post("/api/field/events", status_code=status.HTTP_201_CREATED)
+def submit_field_event(payload: FieldCaptureRequest):
+    job_id = normalize_job_id(payload.qr_or_job_id)
+    if job_id not in VALID_JOBS:
+        raise HTTPException(404, detail=f"Unknown Job ID: {job_id}")
+
+    event_id = f"EVT-{len(FIELD_EVENTS_DB) + 101}"
+    record = {
+        "event_id": event_id,
+        "job_id": job_id,
+        "job_title": VALID_JOBS[job_id],
+        "event_time": payload.event_time,
+        "location": payload.location,
+        "meal_count": payload.meal_count,
+        "photo_evidence": payload.photo_evidence,
+        "status": "PENDING",
+        "reviewed_by": None,
+        "reviewed_at": None,
+    }
+    FIELD_EVENTS_DB[event_id] = record
+    return record
+
+
+@app.post("/api/field/events/{event_id}/review")
+def review_field_event(
+    event_id: str,
+    payload: SupervisorReviewRequest,
+    x_user_role: str = Header(default=""),
+):
+    if x_user_role != "SUPERVISOR":
+        raise HTTPException(403, detail="SUPERVISOR_ROLE_REQUIRED")
+
+    record = FIELD_EVENTS_DB.get(event_id)
+    if record is None:
+        raise HTTPException(404, detail="EVENT_NOT_FOUND")
+    if record["status"] != "PENDING":
+        raise HTTPException(409, detail="EVENT_ALREADY_REVIEWED")
+
+    record.update(
+        status=payload.decision,
+        reviewed_by=x_user_role,
+        reviewed_at=datetime.now(timezone.utc).isoformat(),
+        reviewer_note=payload.reviewer_note,
+    )
+    return record
+
+
+@app.get("/api/impact/verified")
+def verified_impact():
+    events = [
+        e for e in FIELD_EVENTS_DB.values()
+        if e["status"] == "APPROVED"
+    ]
+    return {
+        "verified_meals": sum(e["meal_count"] for e in events),
+        "verified_events": events,
+    }
